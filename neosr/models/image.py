@@ -4,6 +4,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from einops import rearrange
 from torch import Tensor
@@ -23,6 +24,34 @@ from neosr.utils.registry import MODEL_REGISTRY
 
 if TYPE_CHECKING:
     from torch.optim.optimizer import Optimizer
+
+
+def _tensor_summary(name: str, tensor: Tensor | None) -> str:
+    if tensor is None:
+        return f"{name}=None"
+    shape = tuple(int(dim) for dim in tensor.shape)
+    finite = bool(torch.isfinite(tensor).all().item()) if tensor.numel() > 0 else True
+    return (
+        f"{name}(shape={shape}, dtype={tensor.dtype}, device={tensor.device}, "
+        f"finite={finite})"
+    )
+
+
+def _result_extension(image: Any) -> str:
+    if hasattr(image, "dtype") and np.asarray(image).dtype != np.uint8:
+        return ".tif"
+    if hasattr(image, "ndim") and image.ndim == 3 and image.shape[2] not in {1, 3, 4}:
+        return ".tif"
+    return ".png"
+
+
+def _resolve_save_image_dtype(value: Any) -> np.dtype:
+    normalized = str(value or "").strip().lower()
+    if normalized in {"16", "uint16", "u16"}:
+        return np.dtype(np.uint16)
+    if normalized in {"32", "float32", "f32"}:
+        return np.dtype(np.float32)
+    return np.dtype(np.uint8)
 
 
 @MODEL_REGISTRY.register()
@@ -523,7 +552,16 @@ class image(base):
             # wavelet guided loss
             if self.wavelet_guided and current_iter >= self.wavelet_init:
                 with torch.no_grad():
-                    combined_HF, combined_HF_gt = wavelet_guided(self.output, self.gt)
+                    try:
+                        combined_HF, combined_HF_gt = wavelet_guided(self.output, self.gt)
+                    except Exception as exc:
+                        msg = (
+                            "Wavelet-guided loss failed during training. "
+                            f"iter={current_iter}; {_tensor_summary('output', self.output)}; "
+                            f"{_tensor_summary('gt', self.gt)}; "
+                            f"wavelet_guided={self.wavelet_guided}"
+                        )
+                        raise ValueError(msg) from exc
 
             l_g_total: Tensor = torch.zeros(1)
             loss_dict = OrderedDict()
@@ -699,13 +737,21 @@ class image(base):
                     error_if_nonfinite=False,
                 )
 
-        # error if NaN
-        if torch.isnan(l_g_total):
+        nonfinite_losses = [
+            key
+            for key, value in loss_dict.items()
+            if torch.is_tensor(value) and not torch.isfinite(value).all()
+        ]
+        if not torch.isfinite(l_g_total).all():
             msg = f"""
                   {tc.red}
-                  NaN found, aborting training. Make sure you're using a proper learning rate.
+                  Non-finite generator loss detected, aborting training.
+                  Offending losses: {", ".join(nonfinite_losses) if nonfinite_losses else "l_g_total"}.
+                  Make sure you're using a proper learning rate.
                   If you have AMP enabled, try using bfloat16. For more information:
                   https://github.com/muslll/neosr/wiki/Configuration-Walkthrough
+                  {_tensor_summary("output", self.output)}
+                  {_tensor_summary("gt", self.gt)}
                   {tc.end}
                   """
             raise ValueError(msg)
@@ -761,47 +807,143 @@ class image(base):
         tile = (
             self.opt["val"].get("tile", -1) if self.opt.get("val") is not None else -1
         )
+        tile_stride = (
+            self.opt["val"].get("tile_stride", tile)
+            if self.opt.get("val") is not None
+            else tile
+        )
         scale = self.opt["scale"]
+        if tile <= 0:
+            return self.net_g(self.lq)
+        tile_stride = max(1, min(int(tile_stride or tile), tile))
+
+        def _axis_positions(length: int) -> tuple[list[int], int]:
+            if length <= tile:
+                return [0], tile
+            steps = math.ceil((length - tile) / tile_stride)
+            padded_length = steps * tile_stride + tile
+            positions = [idx * tile_stride for idx in range(steps + 1)]
+            if positions[-1] != padded_length - tile:
+                positions.append(padded_length - tile)
+            return positions, padded_length
 
         # pad
-        pad_h = -h % tile
-        pad_w = -w % tile
+        y_positions, padded_h = _axis_positions(h)
+        x_positions, padded_w = _axis_positions(w)
+        pad_h = max(0, padded_h - h)
+        pad_w = max(0, padded_w - w)
         img_pad = F.pad(self.lq, (0, pad_w, 0, pad_h), "reflect")
 
-        # split
-        tiles = rearrange(
-            img_pad.cpu(), "b c (h th) (w tw) -> (b h w) c th tw", th=tile, tw=tile
-        )
+        # split with optional overlap
+        tiles: list[Tensor] = []
+        tile_targets: list[tuple[int, int, int]] = []
+        for batch_idx in range(b):
+            for y in y_positions:
+                for x in x_positions:
+                    tiles.append(img_pad[batch_idx, :, y : y + tile, x : x + tile].cpu())
+                    tile_targets.append((batch_idx, y * scale, x * scale))
 
         # pre-allocate on cpu
-        total_tiles = tiles.shape[0]
+        total_tiles = len(tiles)
         processed = torch.zeros(
-            (total_tiles, c, tile * scale, tile * scale), device="cpu"
+            (b, c, padded_h * scale, padded_w * scale), device="cpu", dtype=torch.float32
+        )
+        weights = torch.zeros(
+            (1, 1, padded_h * scale, padded_w * scale), device="cpu", dtype=torch.float32
         )
         model = (
             self.net_g_ema if (hasattr(self, "ema") and self.ema > 0) else self.net_g
         )
+        weight_y = torch.hann_window(tile * scale, periodic=False, device="cpu")
+        weight_x = torch.hann_window(tile * scale, periodic=False, device="cpu")
+        weight_map = torch.outer(weight_y, weight_x).clamp_min(1e-3).unsqueeze(0).unsqueeze(0)
 
         for i in range(0, total_tiles, b):
             # infer tiles and move to cpu
-            batch = tiles[i : i + b].to(device)
+            batch = torch.stack(tiles[i : i + b], dim=0).to(device)
             with torch.autocast(device_type="cuda", enabled=False):
                 output = model(batch)
-            processed[i : i + b] = output.cpu()
-            # clear memory
-            del batch, output
-            torch.cuda.empty_cache()
+            output_cpu = output.cpu().to(dtype=torch.float32)
+            for local_idx in range(output_cpu.shape[0]):
+                batch_idx, out_y, out_x = tile_targets[i + local_idx]
+                processed[
+                    batch_idx,
+                    :,
+                    out_y : out_y + tile * scale,
+                    out_x : out_x + tile * scale,
+                ] += output_cpu[local_idx] * weight_map[0]
+                weights[
+                    :,
+                    :,
+                    out_y : out_y + tile * scale,
+                    out_x : out_x + tile * scale,
+                ] += weight_map
+            del batch, output, output_cpu
 
         # merge in cpu to avoid OOM
-        self.output = rearrange(
-            processed.cpu(),
-            "(b h w) c th tw -> b c (h th) (w tw)",
-            b=b,
-            h=(h + pad_h) // tile,
-            w=(w + pad_w) // tile,
-        )[:, :, : h * scale, : w * scale]
+        self.output = (processed / weights.clamp_min(1e-6))[:, :, : h * scale, : w * scale]
 
         return self.output
+
+    def _slice_val_data(self, val_data, start: int, length: int):
+        end = start + length
+        chunk = {
+            "lq": val_data["lq"][start:end],
+            "lq_path": val_data["lq_path"][start:end],
+        }
+        if "lq_size" in val_data:
+            chunk["lq_size"] = val_data["lq_size"][start:end]
+        if "gt" in val_data:
+            chunk["gt"] = val_data["gt"][start:end]
+        if "gt_size" in val_data:
+            chunk["gt_size"] = val_data["gt_size"][start:end]
+        return chunk
+
+    def _restore_validation_modes(self, model, sf_mode: bool) -> None:
+        model.train()
+        if sf_mode:
+            self.optimizer_g.train()
+
+    def _cleanup_validation_tensors(self) -> None:
+        for name in ("lq", "output", "gt"):
+            if hasattr(self, name):
+                delattr(self, name)
+
+    def _clear_cuda_cache(self) -> None:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _is_cuda_oom(self, exc: Exception) -> bool:
+        message = str(exc).lower()
+        return isinstance(exc, torch.OutOfMemoryError) or "out of memory" in message
+
+    def _next_tile_size(self, current_tile: int, min_tile: int) -> int | None:
+        if min_tile <= 0:
+            return None
+        if current_tile <= 0:
+            return max(min_tile, 256)
+        if current_tile <= min_tile:
+            return None
+        next_tile = max(min_tile, current_tile // 2)
+        if next_tile >= current_tile:
+            return None
+        return next_tile
+
+    def _maybe_grow_batch_size(
+        self, current_batch_size: int, max_batch_size: int
+    ) -> int:
+        if current_batch_size >= max_batch_size or not torch.cuda.is_available():
+            return current_batch_size
+        try:
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+        except Exception:
+            return current_batch_size
+        if total_bytes <= 0:
+            return current_batch_size
+        headroom = free_bytes / total_bytes
+        if headroom < 0.55:
+            return current_batch_size
+        return min(max_batch_size, current_batch_size + 1)
 
     def dist_validation(
         self, dataloader, current_iter: int, tb_logger, save_img: bool = True
@@ -858,102 +1000,197 @@ class image(base):
 
         if use_pbar:
             pbar = tqdm(
-                total=len(dataloader), unit="image", colour="green", ascii=" >="
+                total=len(dataloader.dataset), unit="image", colour="green", ascii=" >="
             )
 
         metric_data = {}
+        logger = get_root_logger()
+        val_opt = self.opt.get("val", {})
+        save_img_dtype = _resolve_save_image_dtype(val_opt.get("save_img_dtype"))
+        save_lq_dtype = _resolve_save_image_dtype(
+            val_opt.get("save_lq_dtype", val_opt.get("save_img_dtype"))
+        )
+        active_batch_size = max(1, int(val_opt.get("batch_size", 1) or 1))
+        min_batch_size = max(1, int(val_opt.get("min_batch_size", 1) or 1))
+        max_batch_size = max(
+            min_batch_size, int(val_opt.get("max_batch_size", active_batch_size) or active_batch_size)
+        )
+        adaptive_batching = bool(val_opt.get("adaptive_batching", False))
+        min_tile = max(0, int(val_opt.get("min_tile", 0) or 0))
+        logger.info(
+            f"Adaptive batch size: {active_batch_size} (min={min_batch_size}, max={max_batch_size}, workers={val_opt.get('num_workers', 0)})"
+        )
 
         for _idx, val_data in enumerate(dataloader):
-            img_name = Path(val_data["lq_path"][0]).stem
-            self.feed_data(val_data)
-
             model = (
                 self.net_g_ema
                 if (hasattr(self, "ema") and self.ema > 0)
                 else self.net_g
             )
             sf_mode = self.sf_optim_g and self.is_train
-            # set eval mode
             model.eval()
             if sf_mode:
                 self.optimizer_g.eval()
-            # inference
-            tile_opt = self.opt["val"].get("tile", -1)
-            with torch.inference_mode():
-                self.output = self.tile_val() if tile_opt != -1 else model(self.lq)
-            # set train mode
-            model.train()
-            if sf_mode:
-                self.optimizer_g.train()
-
-            visuals = self.get_current_visuals()
-            sr_img = tensor2img([visuals["result"]])
-            metric_data["img"] = sr_img
-            if "gt" in visuals:
-                gt_img = tensor2img([visuals["gt"]])
-                metric_data["img2"] = gt_img
-                del self.gt
-
-            # tentative for out of GPU memory
-            del self.lq
-            del self.output
-            torch.cuda.empty_cache()
-
-            # check if dataset has save_img option, and if so overwrite global save_img option
-            val_suffix = self.opt["val"].get("suffix", None)
-            v_folder = self.opt["path"]["visualization"]
-            if save_img:
-                if self.opt["is_train"]:
-                    save_img_path = (
-                        Path(v_folder) / img_name / f"{img_name}_{current_iter}.png"
-                    )
-                elif val_suffix is not None:
-                    save_img_path = (
-                        Path(v_folder)
-                        / dataset_name
-                        / f"{img_name}_{self.opt['val']['suffix']}.png"
-                    )
-                else:
-                    save_img_path = (
-                        Path(v_folder)
-                        / dataset_name
-                        / f"{img_name}_{self.opt['name']}.png"
-                    )
-                imwrite(sr_img, str(save_img_path))  # type: ignore[arg-type]
-
-                # add original lq and gt to results folder, once
-                if self.opt["val"].get("save_lq", True):
-                    save_lq_img_path = Path(v_folder) / img_name / f"{img_name}_lq.png"
-                    original_lq = tensor2img([visuals["lq"]])
-                    imwrite(original_lq, str(save_lq_img_path))
-
-            # check for dataset option save_tb, to save images on tb_logger
-            if self.is_train:
-                save_tb_img = self.opt["logger"].get("save_tb_img", False)
-                if save_tb_img:
-                    sr_img_tb = tensor2img([visuals["result"]], rgb2bgr=False)
-                    tb_logger.add_image(
-                        f"{img_name}/{current_iter}",
-                        sr_img_tb,
-                        global_step=current_iter,
-                        dataformats="HWC",
-                    )
-
-            if with_metrics:
-                # calculate metrics
-                for name, opt_ in self.opt["val"]["metrics"].items():
+            batch_count = len(val_data["lq_path"])
+            batch_start = 0
+            while batch_start < batch_count:
+                model.eval()
+                if sf_mode:
+                    self.optimizer_g.eval()
+                chunk_size = min(active_batch_size, batch_count - batch_start)
+                chunk = self._slice_val_data(val_data, batch_start, chunk_size)
+                tile_opt = self.opt["val"].get("tile", -1)
+                try:
+                    self.feed_data(chunk)
                     with torch.inference_mode():
-                        self.metric_results[name] += calculate_metric(metric_data, opt_)  # type: ignore[reportOperatorIssue]
-            if use_pbar:
-                pbar.update(1)  # type: ignore[reportPossiblyUnboundVariable]
-                pbar.set_description(f"{tc.light_green}Inferring on {img_name}{tc.end}")  # type: ignore[reportPossiblyUnboundVariable]
+                        self.output = (
+                            self.tile_val() if tile_opt != -1 else model(self.lq)
+                        )
+                    visuals = self.get_current_visuals()
+                    lq_sizes = chunk.get("lq_size") or [
+                        (int(visuals["lq"].shape[-2]), int(visuals["lq"].shape[-1]))
+                    ] * len(chunk["lq_path"])
+                    scale = int(self.opt["scale"])
+                    if "gt" in visuals:
+                        default_gt_sizes = [
+                            (
+                                min(int(visuals["gt"].shape[-2]), lq_h * scale),
+                                min(int(visuals["gt"].shape[-1]), lq_w * scale),
+                            )
+                            for lq_h, lq_w in lq_sizes
+                        ]
+                    else:
+                        default_gt_sizes = lq_sizes
+                    gt_sizes = chunk.get("gt_size") or default_gt_sizes
+                    val_suffix = self.opt["val"].get("suffix", None)
+                    v_folder = self.opt["path"]["visualization"]
+
+                    for sample_idx, img_path in enumerate(chunk["lq_path"]):
+                        img_name = Path(img_path).stem
+                        lq_h, lq_w = lq_sizes[sample_idx]
+                        sr_tensor = visuals["result"][
+                            sample_idx : sample_idx + 1, :, : lq_h * scale, : lq_w * scale
+                        ]
+                        sr_img = tensor2img([sr_tensor])
+                        metric_data["img"] = sr_img
+                        if "gt" in visuals:
+                            gt_h, gt_w = gt_sizes[sample_idx]
+                            gt_tensor = visuals["gt"][
+                                sample_idx : sample_idx + 1, :, :gt_h, :gt_w
+                            ]
+                            metric_data["img2"] = tensor2img([gt_tensor])
+
+                        if save_img:
+                            sr_img_for_save = tensor2img([sr_tensor], out_type=save_img_dtype)
+                            save_ext = _result_extension(sr_img_for_save)
+                            if self.opt["is_train"]:
+                                save_img_path = (
+                                    Path(v_folder)
+                                    / img_name
+                                    / f"{img_name}_{current_iter}{save_ext}"
+                                )
+                            elif val_suffix is not None:
+                                save_img_path = (
+                                    Path(v_folder)
+                                    / dataset_name
+                                    / f"{img_name}_{self.opt['val']['suffix']}{save_ext}"
+                                )
+                            else:
+                                save_img_path = (
+                                    Path(v_folder)
+                                    / dataset_name
+                                    / f"{img_name}_{self.opt['name']}{save_ext}"
+                                )
+                            imwrite(sr_img_for_save, str(save_img_path))  # type: ignore[arg-type]
+
+                            if self.opt["val"].get("save_lq", True):
+                                lq_tensor = visuals["lq"][
+                                    sample_idx : sample_idx + 1, :, :lq_h, :lq_w
+                                ]
+                                original_lq = tensor2img([lq_tensor], out_type=save_lq_dtype)
+                                lq_ext = _result_extension(original_lq)
+                                save_lq_img_path = (
+                                    Path(v_folder) / img_name / f"{img_name}_lq{lq_ext}"
+                                )
+                                imwrite(original_lq, str(save_lq_img_path))
+
+                        if self.is_train:
+                            save_tb_img = self.opt["logger"].get("save_tb_img", False)
+                            if save_tb_img:
+                                sr_img_tb = tensor2img([sr_tensor], rgb2bgr=False)
+                                if not (
+                                    hasattr(sr_img_tb, "ndim")
+                                    and sr_img_tb.ndim == 3
+                                    and sr_img_tb.shape[2] not in {1, 3, 4}
+                                ):
+                                    tb_logger.add_image(
+                                        f"{img_name}/{current_iter}",
+                                        sr_img_tb,
+                                        global_step=current_iter,
+                                        dataformats="HWC",
+                                    )
+
+                        if with_metrics:
+                            for name, opt_ in self.opt["val"]["metrics"].items():
+                                with torch.inference_mode():
+                                    self.metric_results[name] += calculate_metric(metric_data, opt_)  # type: ignore[reportOperatorIssue]
+                        if use_pbar:
+                            pbar.update(1)  # type: ignore[reportPossiblyUnboundVariable]
+                            pbar.set_description(
+                                f"{tc.light_green}Inferring on {img_name}{tc.end}"
+                            )  # type: ignore[reportPossiblyUnboundVariable]
+
+                    batch_start += chunk_size
+                    self._cleanup_validation_tensors()
+                    grown_batch_size = (
+                        self._maybe_grow_batch_size(active_batch_size, max_batch_size)
+                        if adaptive_batching
+                        else active_batch_size
+                    )
+                    if grown_batch_size != active_batch_size:
+                        active_batch_size = grown_batch_size
+                        logger.info(
+                            f"Adaptive batch size increased to {active_batch_size}"
+                        )
+                except RuntimeError as exc:
+                    self._cleanup_validation_tensors()
+                    if not self._is_cuda_oom(exc):
+                        raise
+                    self._clear_cuda_cache()
+                    if adaptive_batching and active_batch_size > min_batch_size:
+                        next_batch_size = max(
+                            min_batch_size, max(1, active_batch_size // 2)
+                        )
+                        if next_batch_size < active_batch_size:
+                            active_batch_size = next_batch_size
+                            logger.warning(
+                                f"OOM backoff: reduced batch size to {active_batch_size}"
+                            )
+                            continue
+                    next_tile = (
+                        self._next_tile_size(int(tile_opt), min_tile)
+                        if adaptive_batching
+                        else None
+                    )
+                    if next_tile is not None:
+                        self.opt["val"]["tile"] = next_tile
+                        logger.warning(f"Tile backoff: reduced tile size to {next_tile}")
+                        continue
+                    logger.error(
+                        "[fatal_oom] ADAPTIVE_INFERENCE_EXHAUSTED batch_size=%s tile=%s",
+                        active_batch_size,
+                        tile_opt,
+                    )
+                    raise
+                finally:
+                    self._restore_validation_modes(model, sf_mode)
 
         if use_pbar:
             pbar.close()  # type: ignore[reportPossiblyUnboundVariable]
 
         if with_metrics:
             for metric in self.metric_results:
-                self.metric_results[metric] = self.metric_results[metric] / _idx + 1  # type: ignore[reportPossiblyUnboundVariable]
+                self.metric_results[metric] = self.metric_results[metric] / (_idx + 1)  # type: ignore[reportPossiblyUnboundVariable]
                 # update the best metric result
                 self._update_best_metric_result(
                     dataset_name, metric, self.metric_results[metric], current_iter

@@ -5,6 +5,65 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 
+def _describe_tensor(tensor: Tensor) -> str:
+    shape = tuple(int(dim) for dim in tensor.shape)
+    return (
+        f"shape={shape}, dtype={tensor.dtype}, device={tensor.device}, "
+        f"numel={tensor.numel()}"
+    )
+
+
+def _validate_wavelet_input(name: str, tensor: Tensor) -> None:
+    if tensor.ndim != 4:
+        raise ValueError(
+            f"wavelet_guided expected {name} to be 4D (N, C, H, W), got {_describe_tensor(tensor)}"
+        )
+    if tensor.shape[0] <= 0 or tensor.shape[2] <= 0 or tensor.shape[3] <= 0:
+        raise ValueError(
+            f"wavelet_guided expected non-empty {name} dimensions, got {_describe_tensor(tensor)}"
+        )
+    if tensor.shape[1] <= 0:
+        raise ValueError(
+            f"wavelet_guided expected {name} to have at least one channel, got {_describe_tensor(tensor)}"
+        )
+    if not torch.isfinite(tensor).all():
+        raise ValueError(
+            f"wavelet_guided received non-finite values in {name}: {_describe_tensor(tensor)}"
+        )
+
+
+def _to_luma_channel(name: str, tensor: Tensor) -> Tensor:
+    _validate_wavelet_input(name, tensor)
+    channels = int(tensor.shape[1])
+    if channels >= 3:
+        return 16.0 + (
+            tensor[:, 0:1, :, :] * 65.481
+            + tensor[:, 1:2, :, :] * 128.553
+            + tensor[:, 2:3, :, :] * 24.966
+        )
+    if channels == 1:
+        return tensor[:, 0:1, :, :]
+    # Unexpected channel layouts should still be handled deterministically instead of
+    # producing empty tensors deeper in the wavelet stack.
+    return tensor.mean(dim=1, keepdim=True)
+
+
+def _combine_high_frequency_bands(name: str, source: Tensor, wavelet: Tensor) -> Tensor:
+    _validate_wavelet_input(name, source)
+    channels = int(source.shape[1])
+    if wavelet.ndim != 4 or wavelet.shape[1] != channels * 4:
+        raise ValueError(
+            f"wavelet_guided expected {name} wavelet output to have {channels * 4} channels, "
+            f"got {_describe_tensor(wavelet)}"
+        )
+    reshaped = wavelet.view(
+        wavelet.shape[0], channels, 4, wavelet.shape[2], wavelet.shape[3]
+    )
+    high_frequency = reshaped[:, :, 1:, :, :]
+    weights = source.new_tensor((0.035, 0.025, 0.02)).view(1, 1, 3, 1, 1)
+    return (high_frequency * weights).sum(dim=2)
+
+
 def mypad(x: Tensor, pad: tuple[int, int, int, int]) -> Tensor:
     """Function to do numpy like padding with mode "periodic" on tensors.
     Only works for 2-D padding.
@@ -399,34 +458,10 @@ def wavelet_guided(output: Tensor, gt: Tensor) -> tuple[Tensor, Tensor]:
         gt.device, dtype=gt.dtype, non_blocking=True
     )
 
-    # wavelet bands of sr image
-    sr_img_y = 16.0 + (
-        output[:, 0:1, :, :] * 65.481
-        + output[:, 1:2, :, :] * 128.553
-        + output[:, 2:, :, :] * 24.966
-    )
-    wavelet_sr: Tensor = sfm(sr_img_y)[0]
+    wavelet_sr: Tensor = sfm(output)[0]
+    combined_HF = _combine_high_frequency_bands("output", output, wavelet_sr)
 
-    # LL: Tensor = wavelet_sr[:, 0:1, :, :] * 0.02
-    LH: Tensor = wavelet_sr[:, 1:2, :, :] * 0.035
-    HL: Tensor = wavelet_sr[:, 2:3, :, :] * 0.025
-    HH: Tensor = wavelet_sr[:, 3:, :, :] * 0.02
-
-    combined_HF = torch.cat((LH, HL, HH), dim=1)
-
-    # wavelet bands of hr image
-    hr_img_y = 16.0 + (
-        gt[:, 0:1, :, :] * 65.481
-        + gt[:, 1:2, :, :] * 128.553
-        + gt[:, 2:, :, :] * 24.966
-    )
-    wavelet_hr: Tensor = sfm(hr_img_y)[0]
-
-    # LL_gt: Tensor = wavelet_hr[:, 0:1, :, :] * 0.02
-    LH_gt: Tensor = wavelet_hr[:, 1:2, :, :] * 0.035
-    HL_gt: Tensor = wavelet_hr[:, 2:3, :, :] * 0.025
-    HH_gt: Tensor = wavelet_hr[:, 3:, :, :] * 0.02
-
-    combined_HF_gt = torch.cat((LH_gt, HL_gt, HH_gt), dim=1)
+    wavelet_hr: Tensor = sfm(gt)[0]
+    combined_HF_gt = _combine_high_frequency_bands("gt", gt, wavelet_hr)
 
     return combined_HF, combined_HF_gt

@@ -72,7 +72,7 @@ class single(data.Dataset):
         img_bytes = self.file_client.get(lq_path, "lq")  # type: ignore[attr-defined]
 
         try:
-            img_lq = imfrombytes(img_bytes, float32=True)
+            img_lq = imfrombytes(img_bytes, flag="unchanged", float32=True)
         except AttributeError:
             raise AttributeError(lq_path)
 

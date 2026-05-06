@@ -107,7 +107,9 @@ class paired(data.Dataset):
         img_bytes = self.file_client.get(gt_path, "gt")  # type: ignore[attr-defined]
 
         try:
-            img_gt: np.ndarray | ArrayLike = imfrombytes(img_bytes, float32=True)
+            img_gt: np.ndarray | ArrayLike = imfrombytes(
+                img_bytes, flag="unchanged", float32=True
+            )
         except AttributeError:
             raise AttributeError(gt_path)
 
@@ -115,7 +117,9 @@ class paired(data.Dataset):
         img_bytes = self.file_client.get(lq_path, "lq")  # type: ignore[attr-defined]
 
         try:
-            img_lq: np.ndarray | ArrayLike = imfrombytes(img_bytes, float32=True)
+            img_lq: np.ndarray | ArrayLike = imfrombytes(
+                img_bytes, flag="unchanged", float32=True
+            )
         except AttributeError:
             raise AttributeError(lq_path)
 

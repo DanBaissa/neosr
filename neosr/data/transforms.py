@@ -178,7 +178,7 @@ def basic_augment(
         if vflip:  # vertical
             cv2.flip(img, 0, img)  # type: ignore[arg-type]
         if rot90:
-            img = img.transpose(1, 0, 2)
+            img = np.swapaxes(img, 0, 1)
         return img
 
     if not isinstance(imgs, list):

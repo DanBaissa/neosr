@@ -150,7 +150,7 @@ def paired_paths_from_folder(
         f"The len of keys should be 2 with [input_key, gt_key]. But got {len(keys)}"
     )
 
-    extensions = (".jpg", ".jpeg", ".png", ".webp")
+    extensions = (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff")
     input_folder, gt_folder = folders
     input_key, gt_key = keys
 
